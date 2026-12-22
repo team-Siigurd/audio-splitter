@@ -92,7 +92,7 @@ def completed_status(client, response):
 
 def test_health_and_version(client):
     assert client.get("/health").json() == {"status": "ok"}
-    assert client.get("/").json()["version"] == "2.1.0"
+    assert client.get("/").json()["version"] == "2.1.1"
 
 
 @pytest.mark.parametrize("format_name", ["wav", "mp3", "mp4"])
@@ -225,3 +225,60 @@ def test_submitted_filename_cannot_choose_storage_path(client, media_files, isol
     assert result["count"] == 2
     assert not (isolated_jobs.parent / "unexpected.mp3").exists()
     assert {item.name for item in isolated_jobs.iterdir()} == {result["job_id"]}
+
+
+@pytest.mark.parametrize(("duration", "expected"), [
+    (0.324, []),
+    (900, []),
+    (900.324, []),
+    (900.999, []),
+    (901, [900]),
+    (3600, [900, 1800, 2700]),
+    (3600.324, [900, 1800, 2700]),
+    (3601.5, [900, 1800, 2700, 3600]),
+])
+def test_segment_cuts(duration, expected):
+    assert service._segment_cuts(duration, 900) == expected
+
+
+def audio_packets(path):
+    return subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", str(path),
+        "-map", "0:a:0", "-c:a", "copy", "-f", "data", "-",
+    ], timeout=30)
+
+
+@pytest.mark.parametrize("endpoint", ["/split-upload", "/split"])
+def test_short_tail_preserves_all_audio(client, tmp_path, monkeypatch, endpoint, media_files):
+    source = tmp_path / "source.mp3"
+    run_ffmpeg(
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=120.24",
+        "-b:a", "48k", source,
+    )
+    if endpoint == "/split-upload":
+        response = start_upload(client, source)
+    else:
+        def local_download(url, target):
+            shutil.copyfile(source, target)
+            return source.stat().st_size
+
+        monkeypatch.setattr(service, "download_source", local_download)
+        response = client.post(endpoint, json={
+            "url": "https://tenant.sharepoint.com/source.mp3", "segment_seconds": 60,
+        })
+    result = completed_status(client, response)
+    assert result["count"] == len(result["chunks"]) == 2
+    job_dir = service.OUTPUT_ROOT / result["job_id"]
+    assert not (job_dir / "encoded.mp3").exists()
+    assert not (job_dir / "chunk_002.mp3").exists()
+    reference = tmp_path / "continuous.mp3"
+    run_ffmpeg("-i", source, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", reference)
+    parts = []
+    for url in result["chunks"]:
+        download = client.get(url)
+        assert download.status_code == 200
+        part = tmp_path / url.split("/")[-1]
+        part.write_bytes(download.content)
+        parts.append(audio_packets(part))
+    assert len(parts[1]) > len(parts[0])
+    assert b"".join(parts) == audio_packets(reference)

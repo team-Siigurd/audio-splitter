@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -13,7 +14,7 @@ from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, HttpUrl
 
-app = FastAPI(title="Audio Splitter", version="2.1.0")
+app = FastAPI(title="Audio Splitter", version="2.1.1")
 
 # -----------------------------------------------------------------------------
 # Configuration
@@ -21,6 +22,7 @@ app = FastAPI(title="Audio Splitter", version="2.1.0")
 OUTPUT_ROOT = Path(os.getenv("OUTPUT_ROOT", "/tmp/audio-splitter"))
 OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
 
+MIN_TAIL_SECONDS = 1
 FILE_TTL_SECONDS = int(os.getenv("FILE_TTL_SECONDS", str(6 * 60 * 60)))
 RETRY_AFTER_SECONDS = int(os.getenv("RETRY_AFTER_SECONDS", "30"))
 DOWNLOAD_CONNECT_TIMEOUT = int(os.getenv("DOWNLOAD_CONNECT_TIMEOUT", "30"))
@@ -143,6 +145,50 @@ def download_source(source_url: str, target: Path) -> int:
     return downloaded
 
 
+def _segment_cuts(duration: float, segment_seconds: int) -> list[int]:
+    """Omit the last cut if it would leave less than a second of audio."""
+    last_cut = math.floor((duration - MIN_TAIL_SECONDS) / segment_seconds)
+    return [n * segment_seconds for n in range(1, last_cut + 1)]
+
+
+def _run_media_tool(*args: str) -> str:
+    result = subprocess.run(args, capture_output=True, text=True)
+    if result.returncode:
+        tool = "FFmpeg" if args[0] == "ffmpeg" else "ffprobe"
+        raise RuntimeError(f"{tool} failed: {result.stderr[-4000:]}")
+    return result.stdout.strip()
+
+
+def _split_audio(source: Path, segment_seconds: int) -> list[str]:
+    """Measure the encoded MP3, then split without re-encoding or dropping frames."""
+    encoded = source.with_name("encoded.mp3")
+    try:
+        _run_media_tool(
+            "ffmpeg", "-v", "error", "-y", "-i", str(source),
+            "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", str(encoded),
+        )
+        duration = float(_run_media_tool(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(encoded),
+        ))
+        cuts = _segment_cuts(duration, segment_seconds)
+        chunks = [f"chunk_{i:03d}.mp3" for i in range(len(cuts) + 1)]
+        if not cuts:
+            encoded.replace(source.with_name(chunks[0]))
+        else:
+            _run_media_tool(
+                "ffmpeg", "-v", "error", "-y", "-i", str(encoded),
+                "-map", "0:a:0", "-c:a", "copy", "-f", "segment",
+                "-segment_times", ",".join(map(str, cuts)), "-reset_timestamps", "1",
+                str(source.with_name("chunk_%03d.mp3")),
+            )
+        if any(source.with_name(name).stat().st_size == 0 for name in chunks):
+            raise RuntimeError("FFmpeg produced an empty audio segment.")
+        return chunks
+    finally:
+        encoded.unlink(missing_ok=True)
+
+
 def process_audio_job(job_id: str, source_url: str | None, segment_seconds: int) -> None:
     job_dir = _job_dir(job_id)
     source_file = job_dir / "source_media"
@@ -159,46 +205,7 @@ def process_audio_job(job_id: str, source_url: str | None, segment_seconds: int)
         # Both input methods use the same conversion and chunking settings.
         set_job(job_id, status="processing", stage="splitting")
 
-        output_pattern = job_dir / "chunk_%03d.mp3"
-
-        command = [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-i",
-            str(source_file),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-b:a",
-            "32k",
-            "-f",
-            "segment",
-            "-segment_time",
-            str(segment_seconds),
-            "-reset_timestamps",
-            "1",
-            str(output_pattern),
-        ]
-
-        result = subprocess.run(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
-
-        if result.returncode != 0:
-            raise RuntimeError(f"FFmpeg failed: {result.stderr[-4000:]}")
-
-        chunks = sorted(path.name for path in job_dir.glob("chunk_*.mp3"))
-        if not chunks:
-            raise RuntimeError("FFmpeg completed, but no chunks were created.")
+        chunks = _split_audio(source_file, segment_seconds)
 
         try:
             source_file.unlink()
@@ -232,7 +239,7 @@ def process_audio_job(job_id: str, source_url: str | None, segment_seconds: int)
 def root():
     return {
         "service": "audio-splitter",
-        "version": "2.1.0",
+        "version": app.version,
         "health": "/health",
     }
 
